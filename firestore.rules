@@ -1,0 +1,71 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null; }
+    function profile() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+    function isAdmin() { return signedIn() && profile().role == 'admin'; }
+
+    match /users/{uid} {
+      allow read: if signedIn() && request.auth.uid == uid;
+      // Засах дүрэм байхгүй тул
+      // хэрэглэгч өөрийгөө админ болгож чадахгүй.
+      allow create: if signedIn() && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['name', 'phone', 'role'])
+        && request.resource.data.role == 'customer'
+        && request.resource.data.phone.matches('^[6-9][0-9]{7}$')
+        && request.auth.token.email == request.resource.data.phone + '@cargo-app.example';
+    }
+
+    match /shipments/{code} {
+      function old() { return resource.data; }
+      function new() { return request.resource.data; }
+      function changed() { return new().diff(old()).affectedKeys(); }
+
+      function isNextStatus() {
+        return (old().status == 'registered' && new().status == 'arrivedWarehouse')
+          || (old().status == 'arrivedWarehouse' && new().status == 'inTransit'
+              && old().weightGrams != null)
+          || (old().status == 'inTransit' && new().status == 'arrivedUb')
+          || (old().status == 'arrivedUb' && new().status == 'delivered');
+      }
+
+      // resource == null: шинэ трак код чөлөөтэй эсэхийг шалгахад.
+      allow get: if signedIn()
+        && (resource == null || old().ownerUid == request.auth.uid || isAdmin());
+      allow list: if signedIn() && (old().ownerUid == request.auth.uid || isAdmin());
+
+      allow create: if signedIn() && profile().role == 'customer'
+        && code.matches('^[A-Z0-9]{8,20}$')
+        && new().ownerUid == request.auth.uid
+        && new().ownerPhone == profile().phone
+        && new().ownerName == profile().name
+        && new().description is string && new().description.size() > 0
+        && new().status == 'registered'
+        && new().weightGrams == null && new().price == null
+        && new().history.keys().hasOnly(['registered']);
+
+      allow update: if signedIn() && old().ownerUid == request.auth.uid
+        && old().status == 'registered'
+        && changed().hasOnly(['description'])
+        && new().description is string && new().description.size() > 0;
+
+      allow update: if isAdmin() && old().status == 'arrivedWarehouse'
+        && changed().hasOnly(['weightGrams', 'price'])
+        && new().weightGrams is int
+        && new().weightGrams > 0 && new().weightGrams <= 1000000
+        && new().price is int && new().price >= 3000;
+
+      allow update: if isAdmin()
+        && changed().hasOnly(['status', 'history'])
+        && isNextStatus()
+        && new().history.diff(old().history).affectedKeys().hasOnly([new().status])
+        && new().history[new().status] is timestamp;
+
+      allow delete: if signedIn() && old().ownerUid == request.auth.uid
+        && old().status == 'registered';
+    }
+  }
+}
